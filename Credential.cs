@@ -1,4 +1,5 @@
 ﻿using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using Windows.Win32.Security.Credentials;
@@ -15,8 +16,6 @@ public sealed class Credential : IDisposable, IEquatable<Credential>, IEquatable
     private SafeMemoryHandle? _keyHandle;
     private bool _credentialEncrypted;
     private bool _keyEncrypted;
-    private delegate Span<byte> KeyConverter(Span<byte> secret, ReadOnlySpan<byte> engineId);
-    private byte[] _engineId = [];
 
     private static readonly CREDUIWIN_FLAGS BASIC = (CREDUIWIN_FLAGS)((int)CREDUIWIN_FLAGS.CREDUIWIN_GENERIC | CREDUIWIN_DO_NOT_PACK_AAD_AUTHORITY);
 
@@ -83,12 +82,6 @@ public sealed class Credential : IDisposable, IEquatable<Credential>, IEquatable
         try {
             using SafeMemoryHandle prePack = CredApi.PackCredential(userName);
             _credHandle = CredApi.WindowsCredentialsPrompt(promptText, callerHandle, prePack, BASIC);
-#if UNSAFETRACE
-            Span<byte> cred = stackalloc byte[(int)_credHandle.Length];
-            _credHandle.CopyTo(cred);
-            Debug.WriteLine($"Cred Buffer [{cred.Length:D3}]: {string.Join(' ', cred.ToArray().Select(b => Convert.ToHexString([b])))}");
-            CryptographicOperations.ZeroMemory(cred);
-#endif
             EncryptCred();
             _credentialEncrypted = true;
             Type = CredentialType.User;
@@ -112,12 +105,6 @@ public sealed class Credential : IDisposable, IEquatable<Credential>, IEquatable
                 SafeMemoryHandle.MemoryType.CoTaskMem
             );
         }
-#if UNSAFETRACE
-        Span<byte> cred = stackalloc byte[(int)_credHandle.Length];
-        _credHandle.CopyTo(cred);
-        Debug.WriteLine($"Input Cred Buffer          [{cred.Length:D3}]: {string.Join(' ', cred.ToArray().Select(b => Convert.ToHexString([b])))}");
-        CryptographicOperations.ZeroMemory(cred);
-#endif
         EncryptCred();
         _credentialEncrypted = true;
     }
@@ -132,130 +119,88 @@ public sealed class Credential : IDisposable, IEquatable<Credential>, IEquatable
         EncryptCred();
         _credentialEncrypted = true;
     }
-    public bool Authenticate(ReadOnlySpan<byte> authenticationParameters, ReadOnlySpan<byte> wholeMessage, Authentication algo) {
-        if (_keyHandle is null || _keyHandle.IsInvalid) {
-            return false;
-        }
-        _gate.Wait();
-        try {
-            if (_keyEncrypted) {
-                DecryptKey();
-            }
-            Span<byte> key = new byte[_keyHandle.Length];
-            try {
-                _keyHandle.CopyTo(key);
-                return algo.AuthenticateIncomingMsg(key, authenticationParameters, wholeMessage);
-            } finally {
-                CryptographicOperations.ZeroMemory(key);
-            }
-        } finally {
-            EncryptKey();
-            _ = _gate.Release();
-        }
-    }
-    public ReadOnlySpan<byte> Decrypt(byte[] encryptedBytes, int engineBoots, int engineTime, Privacy algo, Span<byte> privParams) {
+    public ReadOnlySpan<byte> Decrypt(byte[] encryptedBytes) {
         if (_keyHandle is null || _keyHandle.IsInvalid) {
             return [];
         }
         _gate.Wait();
         try {
+            byte[] iv = encryptedBytes[0..16];
+            byte[] cryptBytes = encryptedBytes[16..];
+            if (_keyHandle is null || _keyHandle.IsInvalid || _keyHandle.IsClosed || _keyHandle == SafeMemoryHandle.Zero) {
+                if (!StoreKey(iv)) {
+                    throw new CryptographicException("Could not generate key!");
+                }
+            }
             if (_keyEncrypted) {
                 DecryptKey();
             }
             byte[] key = new byte[_keyHandle.Length];
             try {
-                Marshal.Copy(_keyHandle.DangerousGetHandle(), key, 0, key.Length);
-                return algo.Decrypt(
-                    encryptedBytes,
-                    key,
-                    engineBoots,
-                    engineTime,
-                    privParams
-                );
+                _keyHandle.CopyTo(key);
+                using Aes aesAlg = Aes.Create();
+                aesAlg.IV = iv;
+                ICryptoTransform decryptor = aesAlg.CreateDecryptor(key, iv);
+                using MemoryStream msDecrypt = new(cryptBytes);
+                using CryptoStream csDecrypt = new(msDecrypt, decryptor, CryptoStreamMode.Read);
+                using MemoryStream msPlain = new(checked((int)msDecrypt.Length));
+                csDecrypt.CopyTo(msPlain);
+                if (!msPlain.TryGetBuffer(out ArraySegment<byte> segment)) {
+                    throw new InvalidOperationException("Buffer is not publicly exposable.");
+                }
+                return segment;
             } finally {
                 CryptographicOperations.ZeroMemory(key);
+                CryptographicOperations.ZeroMemory(iv);
             }
         } finally {
             EncryptKey();
             _ = _gate.Release();
         }
     }
-    public ReadOnlySpan<byte> Encrypt(
-            ReadOnlySpan<byte> clearBytes,
-            ReadOnlySpan<byte> engineId,
-            long engineBoots,
-            long engineTime,
-            Privacy privAlgo,
-            out byte[] privParams) {
+    public ReadOnlySpan<byte> Encrypt(ReadOnlySpan<byte> clearBytes) {
         if (_credHandle.IsInvalid) {
-            privParams = [];
             return [];
         }
         _gate.Wait();
+        byte[] iv = [];
         try {
-            if (!engineId.SequenceEqual(_engineId)) {
-                _keyHandle?.Dispose();
-                _keyHandle = null;
-            }
+            using Aes aesAlg = Aes.Create();
+            aesAlg.GenerateIV();
+            iv = aesAlg.IV;
             if (_keyHandle is null || _keyHandle.IsInvalid || _keyHandle.IsClosed || _keyHandle == SafeMemoryHandle.Zero) {
-                StoreCryptoKey(privAlgo, engineId);
-                _engineId = [.. engineId];
+                if (!StoreKey(iv)) {
+                    throw new CryptographicException("Could not generate key!");
+                }
             }
             if (_keyEncrypted) {
                 DecryptKey();
             }
-            Span<byte> key = new byte[_keyHandle!.Length];
+            byte[] key = new byte[_keyHandle!.Length];
             try {
                 _keyHandle.CopyTo(key);
-                Span<byte> cryptBytes = new byte[clearBytes.Length];
-                privAlgo.Encrypt(
-                    [.. clearBytes],
-                    key,
-                    (int)engineBoots,
-                    (int)engineTime,
-                    out privParams
-                ).CopyTo(cryptBytes);
+
+                ICryptoTransform encryptor = aesAlg.CreateEncryptor(key, iv);
+                byte[] cryptBytes = new byte[clearBytes.Length + 16];
+                iv.CopyTo(cryptBytes);
+                using MemoryStream msEncrypt = new();
+                using CryptoStream csEncrypt = new(msEncrypt, encryptor, CryptoStreamMode.Write);
+                csEncrypt.Write(clearBytes);
+                msEncrypt.ToArray().CopyTo(cryptBytes, 16);
                 return cryptBytes;
             } finally {
                 CryptographicOperations.ZeroMemory(key);
             }
         } finally {
             EncryptKey();
+            CryptographicOperations.ZeroMemory(iv);
             _ = _gate.Release();
         }
     }
-    public ReadOnlySpan<byte> GenerateHash(ReadOnlySpan<byte> wholeMessage, ReadOnlySpan<byte> engineId, Authentication algo) {
+    [MemberNotNullWhen(true, nameof(_keyHandle))]
+    private bool StoreKey(byte[] salt) {
         if (_credHandle.IsInvalid) {
-            return [];
-        }
-        _gate.Wait();
-        try {
-            if (!engineId.SequenceEqual(_engineId)) {
-                _keyHandle?.Dispose();
-                _keyHandle = null;
-            }
-            if (_keyHandle is null || _keyHandle.IsInvalid || _keyHandle.IsClosed || _keyHandle == SafeMemoryHandle.Zero) {
-                StoreHashKey(algo, engineId);
-                _engineId = [.. engineId];
-            }
-            if (_keyEncrypted) {
-                DecryptKey();
-            }
-            Span<byte> key = new byte[_keyHandle!.Length];
-            try {
-                _keyHandle.CopyTo(key);
-                return algo.Authenticate(key, wholeMessage);
-            } finally {
-                CryptographicOperations.ZeroMemory(key);
-            }
-        } finally {
-            EncryptKey();
-            _ = _gate.Release();
-        }
-    }
-    private void StoreKey(KeyConverter keygen, ReadOnlySpan<byte> engineId) {
-        if (_credHandle.IsInvalid) {
-            return;
+            return false;
         }
         try {
             if (_credentialEncrypted) {
@@ -276,26 +221,18 @@ public sealed class Credential : IDisposable, IEquatable<Credential>, IEquatable
                     }
                     chars[i] = (char)secret[i * 2];
                 }
-#if UNSAFETRACE
-                Debug.WriteLine("");
-                Debug.WriteLine("");
-                Debug.WriteLine("Key Generation Requested");
-                Debug.WriteLine($"Secret Raw Bytes       [{secret.Length:D3}]: {string.Join(' ', secret.ToArray().Select(b => Convert.ToHexString([b])))}");
-                Debug.WriteLine($"Secret Chars (**term)  [{chars.Length:D3}]: {string.Join("", chars)}**");
-#endif
                 CryptographicOperations.ZeroMemory(secret);
                 secret = new byte[secretLen - 1];
                 for (int i = 0; i < chars.Length; i++) {
                     secret[i] = (byte)chars[i];
                 }
-#if UNSAFETRACE
-                Debug.WriteLine($"Secret ASCII Bytes     [{secret.Length:D3}]: {string.Join(' ', secret.ToArray().Select(b => Convert.ToHexString([b])))}");
-#endif
-                key = keygen(secret, engineId);
+                key = Rfc2898DeriveBytes.Pbkdf2(secret, salt, 600_000, HashAlgorithmName.SHA256, 32);
                 _keyHandle = SafeMemoryHandle.CreateCoTaskMem((uint)key.Length);
                 _keyHandle.CopyFrom(key);
+                return true;
             } catch (Exception ex) {
                 Debug.WriteLine(ex.Message);
+                return false;
             } finally {
                 CryptographicOperations.ZeroMemory(secret);
                 CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(chars.AsSpan()));
@@ -303,18 +240,11 @@ public sealed class Credential : IDisposable, IEquatable<Credential>, IEquatable
             }
         } catch (Exception ex) {
             Debug.WriteLine(ex.Message);
+            return false;
         } finally {
             EncryptCred();
             EncryptKey();
         }
-    }
-    private void StoreHashKey(Authentication algo, ReadOnlySpan<byte> engineId) {
-        KeyConverter del = algo.PasswordToKey;
-        StoreKey(del, engineId);
-    }
-    private void StoreCryptoKey(Privacy algo, ReadOnlySpan<byte> engineId) {
-        KeyConverter del = algo.GetNewInstance().PasswordToKey;
-        StoreKey(del, engineId);
     }
     private void DecryptCred() {
         if (_credHandle.IsInvalid || !_credentialEncrypted) {
