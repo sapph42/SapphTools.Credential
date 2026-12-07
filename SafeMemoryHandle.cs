@@ -25,10 +25,14 @@ public class SafeMemoryHandle : SafeHandle, IEquatable<SafeMemoryHandle> {
     public SafeMemoryHandle(IntPtr existingHandle, bool ownsHandle, int length, MemoryType type) :
         this(existingHandle, ownsHandle, (uint)length, type) { }
 
-    public void Decrypt() => _ = CryptMem.CryptUnprotectMemory(this);
+    public void Decrypt() {
+        if (CryptMem.CryptUnprotectMemory(this) != 0) {
+            throw new CryptographicException("Could not unprotect credential memory.");
+        }
+    }
     public unsafe SafeMemoryHandle Encrypt(bool release = true) {
         if (GetEncryptSize() == EncryptedLength) {
-            _ = CryptMem.CryptProtectMemory(this);
+            ProtectMemory(this);
             return this;
         }
         uint encryptSize = GetEncryptSize();
@@ -38,15 +42,24 @@ public class SafeMemoryHandle : SafeHandle, IEquatable<SafeMemoryHandle> {
         Span<byte> dstData = new((void*)dest.handle, (int)encryptSize);
         dstData.Clear();
         srcData.CopyTo(dstData);
-        _ = CryptMem.CryptProtectMemory(dest);
         try {
+            ProtectMemory(dest);
             return dest;
+        } catch {
+            dest.Dispose();
+            throw;
         } finally {
             if (release) {
                 Dispose();
             }
         }
     }
+    private static void ProtectMemory(SafeMemoryHandle buffer) {
+        if (CryptMem.CryptProtectMemory(buffer) != 0) {
+            throw new CryptographicException("Could not protect credential memory.");
+        }
+    }
+
     public uint GetEncryptSize() {
         return Length % CryptMem.CRYPTPROTECTMEMORY_BLOCK_SIZE != 0
             ? Length + (CryptMem.CRYPTPROTECTMEMORY_BLOCK_SIZE - (Length % CryptMem.CRYPTPROTECTMEMORY_BLOCK_SIZE))

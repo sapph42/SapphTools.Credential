@@ -81,24 +81,6 @@ internal static unsafe partial class CredApi {
         ret.CopyFrom(packBuff);
         return ret;
     }
-    public static int GetPassLength(SafeMemoryHandle authBuffer) {
-        if (authBuffer.IsInvalid) {
-            return -1;
-        }
-        uint userLength = 0;
-        uint passLength = 0;
-        _ = PInvoke.CredUnPackAuthenticationBuffer(
-            0,
-            (void*)authBuffer.DangerousGetHandle(),
-            authBuffer.Length,
-            null,
-            ref userLength,
-            null,
-            null,
-            null,
-            ref passLength);
-        return (int)passLength;
-    }
     public static CredentialPack UnpackAuthBuffer(SafeMemoryHandle authBuffer, bool includePassword) {
         if (authBuffer.IsInvalid) {
             return new CredentialPack();
@@ -120,29 +102,34 @@ internal static unsafe partial class CredApi {
         );
         Span<char> user = new char[(int)userLength + 1];
         Span<char> pass = stackalloc char[(int)passLength + 1];
-        _ = PInvoke.CredUnPackAuthenticationBuffer(
-            0,
-            auth,
-            user,
-            ref userLength,
-            null,
-            ref domainLength,
-            pass,
-            ref passLength
-        );
-        CryptographicOperations.ZeroMemory(auth);
-        SafeMemoryHandle password = SafeMemoryHandle.Zero;
-        if (!includePassword) {
-            CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(pass));
-        } else {
-            password = SafeMemoryHandle.CreateCoTaskMem((passLength + 1) * sizeof(char));
-            password.CopyFrom(MemoryMarshal.AsBytes(pass));
+        try {
+            if (!PInvoke.CredUnPackAuthenticationBuffer(
+                0,
+                auth,
+                user,
+                ref userLength,
+                null,
+                ref domainLength,
+                pass,
+                ref passLength
+            )) {
+                throw new CryptographicException("Could not unpack the Windows credential.");
+            }
+
+            SafeMemoryHandle password = SafeMemoryHandle.Zero;
+            if (includePassword) {
+                Span<byte> passwordBytes = MemoryMarshal.AsBytes(pass[..(int)passLength]);
+                password = SafeMemoryHandle.CreateCoTaskMem((uint)passwordBytes.Length);
+                password.CopyFrom(passwordBytes);
+            }
+            return new CredentialPack() {
+                UserName = user,
+                Domain = [],
+                Password = password
+            };
+        } finally {
+            CryptographicOperations.ZeroMemory(auth);
             CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(pass));
         }
-        return new CredentialPack() {
-            UserName = user,
-            Domain = [],
-            Password = password
-        };
     }
 }
