@@ -1,14 +1,13 @@
-﻿using System.Runtime.InteropServices;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text;
 using Windows.Win32.Security.Credentials;
 
 namespace SapphTools.Credential;
 
-public sealed class Credential : IDisposable, IEquatable<Credential>, IEquatable<SafeMemoryHandle> {
+public sealed class SecureCred : IDisposable, IEquatable<SecureCred>, IEquatable<SafeMemoryHandle> {
     private const int CREDUIWIN_DO_NOT_PACK_AAD_AUTHORITY = 0x00040000;
-
-    private readonly object _gate = new();
-
+    private readonly Lock _gate = new();
     private bool _disposedValue;
     private SafeMemoryHandle _credHandle = SafeMemoryHandle.Zero;
 
@@ -22,6 +21,8 @@ public sealed class Credential : IDisposable, IEquatable<Credential>, IEquatable
     private const int Iterations = 600_000;
 
     private static readonly CREDUIWIN_FLAGS BASIC = (CREDUIWIN_FLAGS)((int)CREDUIWIN_FLAGS.CREDUIWIN_GENERIC | CREDUIWIN_DO_NOT_PACK_AAD_AUTHORITY);
+
+    public bool IsValid => !_disposedValue && !_credHandle.IsInvalid && !_credHandle.IsClosed;
 
     public CredentialType Type { get; private set; }
 
@@ -82,7 +83,7 @@ public sealed class Credential : IDisposable, IEquatable<Credential>, IEquatable
         }
     }
 
-    public Credential(IntPtr? callerHandle, string promptText, string? userName = null) {
+    public SecureCred(IntPtr? callerHandle, string promptText, string? userName = null) {
         try {
             using SafeMemoryHandle prePack = CredApi.PackCredential(userName);
             _credHandle = CredApi.WindowsCredentialsPrompt(promptText, callerHandle, prePack, BASIC);
@@ -95,7 +96,7 @@ public sealed class Credential : IDisposable, IEquatable<Credential>, IEquatable
             _credHandle = SafeMemoryHandle.Zero;
         }
     }
-    public Credential(ref SafeMemoryHandle handle) {
+    public SecureCred(ref SafeMemoryHandle handle) {
         SafeMemoryHandle transferred =
             Interlocked.Exchange(ref handle!, null)
             ?? throw new ArgumentNullException(nameof(handle));
@@ -110,7 +111,7 @@ public sealed class Credential : IDisposable, IEquatable<Credential>, IEquatable
         }
         ProtectCredential();
     }
-    public Credential(string userName, CredentialType type) {
+    public SecureCred(string userName, CredentialType type) {
         Type = type;
         using SafeMemoryHandle prePack = type switch {
             CredentialType.SecretOnly => CredApi.PackCredential("N/A"),
@@ -120,7 +121,8 @@ public sealed class Credential : IDisposable, IEquatable<Credential>, IEquatable
         _credHandle = CredApi.WindowsCredentialsPrompt(string.Empty, null, prePack, BASIC);
         ProtectCredential();
     }
-    public ReadOnlySpan<byte> Decrypt(byte[] encryptedBytes) {
+
+    public Span<byte> Decrypt(byte[] encryptedBytes) {
         ArgumentNullException.ThrowIfNull(encryptedBytes);
         lock (_gate) {
             EnsureUsable();
@@ -146,8 +148,7 @@ public sealed class Credential : IDisposable, IEquatable<Credential>, IEquatable
             }
         }
     }
-
-    public ReadOnlySpan<byte> Encrypt(ReadOnlySpan<byte> clearBytes) {
+    public Span<byte> Encrypt(Span<byte> clearBytes, bool zeroOnEncrypt = false) {
         lock (_gate) {
             EnsureUsable();
             byte[] payload = new byte[checked(HeaderSize + clearBytes.Length + TagSize)];
@@ -166,6 +167,21 @@ public sealed class Credential : IDisposable, IEquatable<Credential>, IEquatable
                 return payload;
             } finally {
                 CryptographicOperations.ZeroMemory(key);
+                if (zeroOnEncrypt) {
+                    CryptographicOperations.ZeroMemory(clearBytes);
+                }
+            }
+        }
+    }
+    public string? GetUserName(bool withDomain = true) {
+        lock (_gate) {
+            EnsureUsable();
+            try {
+                _credHandle.Decrypt();
+                using CredProxy proxy = new(_credHandle);
+                return proxy.GetUserName(withDomain);
+            } finally {
+                ProtectCredential();
             }
         }
     }
@@ -225,15 +241,15 @@ public sealed class Credential : IDisposable, IEquatable<Credential>, IEquatable
         }
     }
 
-    ~Credential() {
+    ~SecureCred() {
         Dispose(disposing: false);
     }
     public void Dispose() {
         Dispose(disposing: true);
         GC.SuppressFinalize(this);
     }
-    public bool Equals(Credential? other) => _credHandle.Equals(other?._credHandle);
+    public bool Equals(SecureCred? other) => _credHandle.Equals(other?._credHandle);
     public bool Equals(SafeMemoryHandle? other) => _credHandle.Equals(other);
-    public override bool Equals(object? obj) => Equals(obj as Credential);
+    public override bool Equals(object? obj) => Equals(obj as SecureCred);
     public override int GetHashCode() => _credHandle.GetHashCode();
 }
