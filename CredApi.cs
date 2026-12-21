@@ -1,4 +1,5 @@
-﻿using System.Runtime.InteropServices;
+using SapphTools.SecureIO;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using Windows.Win32;
 using Windows.Win32.Foundation;

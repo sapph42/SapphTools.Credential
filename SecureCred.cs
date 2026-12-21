@@ -1,6 +1,6 @@
+using SapphTools.SecureIO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
-using System.Text;
 using Windows.Win32.Security.Credentials;
 
 namespace SapphTools.Credential;
