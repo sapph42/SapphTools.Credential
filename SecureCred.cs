@@ -56,7 +56,12 @@ public sealed class SecureCred : IDisposable, IEquatable<SecureCred>, IEquatable
             }
             CredApi.CredentialPack cred = CredApi.UnpackAuthBuffer(_credHandle, false);
             if (!withDomain) {
+                int domainMark = cred.UserName.IndexOf('\\');
+                if (domainMark == -1) {
                 return cred.UserName.ToString();
+                }
+                domainMark++;
+                return cred.UserName[domainMark..].ToString();
             } else if (cred.UserName.ToString().Contains('\\')) {
                 return cred.UserName.ToString();
             } else {
