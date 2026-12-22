@@ -58,7 +58,7 @@ public sealed class SecureCred : IDisposable, IEquatable<SecureCred>, IEquatable
             if (!withDomain) {
                 int domainMark = cred.UserName.IndexOf('\\');
                 if (domainMark == -1) {
-                return cred.UserName.ToString();
+                    return cred.UserName.ToString();
                 }
                 domainMark++;
                 return cred.UserName[domainMark..].ToString();
