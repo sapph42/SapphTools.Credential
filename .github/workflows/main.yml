@@ -1,0 +1,19 @@
+name: Trigger Parent Update
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send Repository Dispatch Event
+        uses: peter-evans/repository-dispatch@v3
+        with:
+          token: ${{ secrets.SECUREJOURNALPING }}
+          repository: sapph42/SapphTools.SecureJournal  # Replace with parent repo
+          event-type: credential-updated                         # Custom event name
+          client-payload: '{"ref": "${{ github.ref }}", "sha": "${{ github.sha }}"}'
